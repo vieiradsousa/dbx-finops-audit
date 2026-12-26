@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dbx-finops-audit"
+version = "0.1.0"
+description = "Read-only, zero-dependency Databricks FinOps & Serverless SQL audit CLI."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Herbert Sousa", email = "herbert.vieira.de.sousa@gmail.com" }
+]
+keywords = ["databricks", "finops", "serverless", "sql", "cost-optimization", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: System :: Monitoring",
+]
+dependencies = []
+
+[project.scripts]
+dbx-finops-audit = "dbx_finops_audit.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/vieiradsousa/dbx-finops-audit"
+Issues = "https://github.com/vieiradsousa/dbx-finops-audit/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dbx_finops_audit"]
