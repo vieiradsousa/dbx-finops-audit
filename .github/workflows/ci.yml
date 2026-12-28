@@ -27,8 +27,9 @@ jobs:
         run: python -m build
       - name: Validate distributions
         run: twine check dist/*
-      - name: Install wheel and smoke test
+      - name: Install wheel, test and smoke test
         run: |
-          python -m pip install dist/*.whl
+          python -m pip install dist/*.whl 'pytest>=8'
+          python -m pytest
           dbx-finops-audit --version
           dbx-finops-audit --help

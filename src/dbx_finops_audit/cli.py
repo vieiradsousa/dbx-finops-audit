@@ -14,14 +14,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
+from .savings import deduplicate, to_float
 
 PRO_UPGRADE_URL = "https://github.com/vieiradsousa/dbx-finops-audit#pro"
+
+EXIT_INCOMPLETE = 3
 
 QUERY_CONFIGS = [
     {
         "name": "01_all_purpose_in_jobs",
         "title": "All-Purpose Compute Burned on Automated Jobs",
         "file": "01_all_purpose_in_jobs.sql",
+        "rate": 0.45,
+        "basis": "45% of the list cost of job hours on all-purpose compute, assuming the jobs move to job compute.",
         "savings_col": "est_monthly_savings_usd",
         "category": "savings",
     },
@@ -29,6 +34,8 @@ QUERY_CONFIGS = [
         "name": "02_retry_and_failure_waste",
         "title": "Failed & Retried Job Runs (Execution Log Waste)",
         "file": "02_retry_and_failure_waste.sql",
+        "rate": None,
+        "basis": "100% of the list cost of failed, timed-out and cancelled runs, assuming all of them were avoidable.",
         "savings_col": "est_wasted_usd",
         "category": "savings",
     },
@@ -36,6 +43,8 @@ QUERY_CONFIGS = [
         "name": "03_oversized_clusters",
         "title": "Oversized Classic Clusters (Low CPU & Memory)",
         "file": "03_oversized_clusters.sql",
+        "rate": 0.35,
+        "basis": "35% of the cluster's list cost, assuming it moves to a smaller size.",
         "savings_col": "est_monthly_savings_usd",
         "category": "savings",
     },
@@ -43,6 +52,8 @@ QUERY_CONFIGS = [
         "name": "04_warehouse_polling_waste",
         "title": "SQL Warehouses Kept Awake by Polling",
         "file": "04_warehouse_polling_waste.sql",
+        "rate": 0.30,
+        "basis": "30% of the warehouse's list cost, assuming polling is reduced so it can auto-stop.",
         "savings_col": "est_monthly_savings_usd",
         "category": "savings",
     },
@@ -90,6 +101,17 @@ def run_cli(cmd: list[str]) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
+def run_api(cmd: list[str]) -> tuple[int, str, str]:
+    """Run a Databricks API call, retrying once if the request times out.
+
+    Every statement is a read-only SELECT, so sending one twice is safe.
+    """
+    rc, out, err = run_cli(cmd)
+    if rc != 0 and "timed out" in (err or out):
+        rc, out, err = run_cli(cmd)
+    return rc, out, err
+
+
 def verify_cli(profile: str) -> None:
     rc, out, err = run_cli(["databricks", "--version"])
     if rc != 0:
@@ -123,7 +145,7 @@ def execute_statement(profile: str, warehouse_id: str, sql_text: str) -> dict:
         "--profile", profile,
         "--json", payload,
     ]
-    rc, out, err = run_cli(cmd)
+    rc, out, err = run_api(cmd)
     if rc != 0:
         raise RuntimeError(f"CLI post failed: {err or out}")
 
@@ -137,7 +159,7 @@ def execute_statement(profile: str, warehouse_id: str, sql_text: str) -> dict:
             "databricks", "api", "get", f"/api/2.0/sql/statements/{statement_id}",
             "--profile", profile,
         ]
-        rc, out, err = run_cli(poll_cmd)
+        rc, out, err = run_api(poll_cmd)
         if rc != 0:
             raise RuntimeError(f"CLI poll failed: {err or out}")
         resp = json.loads(out)
@@ -170,10 +192,140 @@ def format_markdown_table(columns: list[str], rows: list[list[str]], limit: int 
     return "\n".join([header, sep] + body)
 
 
-def main() -> None:
+def run_check(cfg: dict, profile: str, warehouse_id: str, raw_dir: Path, csv_dir: Path) -> dict:
+    """Run one query, save its raw output, and return its columns, rows and any error."""
+    name = cfg["name"]
+    result = {"cfg": cfg, "columns": [], "rows": [], "error": None}
+    raw_path = raw_dir / f"{name}.json"
+    csv_path = csv_dir / f"{name}.csv"
+    error_path = raw_dir / f"{name}_error.json"
+    # Clear this check's files from an earlier run so stale results can't be mistaken for new ones.
+    for path in (raw_path, csv_path, error_path):
+        path.unlink(missing_ok=True)
+    try:
+        resp = execute_statement(profile, warehouse_id, load_query_sql(cfg["file"]))
+        columns, rows = parse_rows(resp)
+        if cfg["savings_col"] and cfg["savings_col"] not in columns:
+            raise RuntimeError(f"Result has no '{cfg['savings_col']}' column")
+        raw_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(columns)
+            writer.writerows(rows)
+        result["columns"], result["rows"] = columns, rows
+    except Exception as exc:
+        result["error"] = str(exc) or type(exc).__name__
+        error_path.write_text(json.dumps({"query": name, "error": result["error"]}, indent=2), encoding="utf-8")
+    return result
+
+
+def summarize(results: list[dict]) -> dict:
+    """Work out the savings each check found, what counts toward the total, and what failed."""
+    findings = {}
+    found = {}
+    for res in results:
+        cfg = res["cfg"]
+        if cfg["category"] != "savings" or res["error"]:
+            continue
+        rows = [dict(zip(res["columns"], row)) for row in res["rows"]]
+        findings[cfg["name"]] = (cfg["savings_col"], rows)
+        found[cfg["name"]] = sum(to_float(row[cfg["savings_col"]]) for row in rows)
+    counted = deduplicate(findings)
+    failed = [res["cfg"] for res in results if res["error"]]
+    return {
+        "found": found,
+        "counted": counted,
+        "total": sum(counted.values()),
+        "overlap": sum(found.values()) - sum(counted.values()),
+        "failed": [cfg["name"] for cfg in failed],
+        # Diagnostic checks add nothing to the total, so only a failed savings check affects it.
+        "total_incomplete": any(cfg["category"] == "savings" for cfg in failed),
+    }
+
+
+def build_report(results: list[dict], summary: dict, profile: str, warehouse_id: str, timestamp: str) -> str:
+    total = summary["total"]
+    incomplete = " (INCOMPLETE)" if summary["total_incomplete"] else ""
+    lines = [
+        "# Databricks 30-Day FinOps Audit Report",
+        "",
+        f"- **Generated:** {timestamp}",
+        f"- **Profile:** `{profile}`",
+        f"- **Warehouse ID:** `{warehouse_id}`",
+        "",
+        "## Executive Summary",
+    ]
+    if summary["failed"]:
+        effect = (
+            "The savings total leaves out failed savings checks, so it is incomplete."
+            if summary["total_incomplete"]
+            else "The savings total is not affected, because only diagnostic checks failed."
+        )
+        lines += [f"> **WARNING:** {len(summary['failed'])} check(s) failed: {', '.join(summary['failed'])}. {effect}", ""]
+    lines += [
+        f"- **Estimated Monthly Savings{incomplete}:** `${total:,.2f}/mo`",
+        f"- **Estimated Annualized Savings{incomplete}:** `${total * 12:,.2f}/yr`",
+    ]
+    if summary["overlap"] >= 0.01:
+        lines.append(
+            f"- **Overlap Removed:** `${summary['overlap']:,.2f}/mo` was flagged by more than one check and is counted once."
+        )
+    lines += [
+        "",
+        "### How Savings Are Estimated",
+        "These are estimates, not guaranteed savings. Costs are Databricks list prices for the last 30 days. "
+        "They leave out negotiated discounts and cloud provider charges for classic compute.",
+        "",
+        "| Check | Assumption |",
+        "| --- | --- |",
+    ]
+    lines += [f"| {cfg['title']} | {cfg['basis']} |" for cfg in QUERY_CONFIGS if cfg["category"] == "savings"]
+    lines += [
+        "",
+        "When several checks flag the same job or cluster, only the largest amount counts toward the total. "
+        "The all-purpose, failed run and oversized cluster checks return their top 25 findings at most.",
+        "",
+        "---",
+        "",
+    ]
+
+    parts = (
+        ("savings", "## Part 1: Direct Savings Opportunities", 10),
+        ("diagnostic", "## Part 2: Serverless, Culprit Drill-Downs & Governance Diagnostics", 15),
+    )
+    for category, heading, limit in parts:
+        sections = []
+        for res in results:
+            cfg = res["cfg"]
+            if cfg["category"] != category:
+                continue
+            section = f"### {cfg['title']}\n"
+            if res["error"]:
+                section += f"**Status:** FAILED: `{res['error']}`\n"
+            else:
+                table = format_markdown_table(res["columns"], res["rows"], limit=limit)
+                if category == "savings":
+                    found = summary["found"][cfg["name"]]
+                    counted = summary["counted"][cfg["name"]]
+                    section += f"**Findings:** {len(res['rows'])} | **Estimated Monthly Savings:** `${found:,.2f}/mo`"
+                    if found - counted >= 0.01:
+                        section += f" (`${counted:,.2f}/mo` counted after removing overlap)"
+                else:
+                    section += f"**Rows Returned:** {len(res['rows'])}"
+                section += f"\n\n{table}\n"
+            sections.append(section)
+        lines += [heading, "", "\n---\n\n".join(sections)]
+        if category == "savings":
+            lines += ["---", ""]
+    return "\n".join(lines)
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(
         prog="dbx-finops-audit",
         description="Read-only Databricks FinOps & Serverless SQL Audit CLI",
+        epilog=f"Exit codes: 0 = all checks ran, 1 = Databricks CLI or login problem, "
+        f"2 = bad arguments, {EXIT_INCOMPLETE} = at least one check failed.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--profile", default="DEFAULT", help="Databricks CLI profile name (default: DEFAULT)")
@@ -190,100 +342,53 @@ def main() -> None:
     raw_dir.mkdir(parents=True, exist_ok=True)
     csv_dir.mkdir(parents=True, exist_ok=True)
 
-    total_monthly_savings = 0.0
-    summary_rows = []
-    savings_sections = []
-    diagnostic_sections = []
-
+    results = []
     for cfg in QUERY_CONFIGS:
-        name = cfg["name"]
-        title = cfg["title"]
-        savings_col = cfg["savings_col"]
-        category = cfg["category"]
+        print(f"\n[RUN] {cfg['name']} ...")
+        res = run_check(cfg, args.profile, args.warehouse_id, raw_dir, csv_dir)
+        results.append(res)
+        if res["error"]:
+            print(f"  -> FAILED | {res['error']}", file=sys.stderr)
+        else:
+            print(f"  -> SUCCEEDED | {len(res['rows'])} rows")
 
-        print(f"\n[RUN] {name} ...")
-        try:
-            sql_text = load_query_sql(cfg["file"])
-            resp = execute_statement(args.profile, args.warehouse_id, sql_text)
-
-            (raw_dir / f"{name}.json").write_text(json.dumps(resp, indent=2), encoding="utf-8")
-            columns, rows = parse_rows(resp)
-
-            with (csv_dir / f"{name}.csv").open("w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(columns)
-                writer.writerows(rows)
-
-            if savings_col and savings_col in columns:
-                idx = columns.index(savings_col)
-                subtotal = 0.0
-                for r in rows:
-                    val = r[idx]
-                    if val is not None:
-                        try:
-                            subtotal += float(val)
-                        except ValueError:
-                            pass
-                total_monthly_savings += subtotal
-                summary_rows.append((name, "SUCCEEDED", len(rows), f"${subtotal:,.2f}/mo"))
-                print(f"  -> SUCCEEDED | {len(rows)} findings | Est. Savings: ${subtotal:,.2f}/mo")
-                md_table = format_markdown_table(columns, rows, limit=10)
-                savings_sections.append(
-                    f"### {title}\n"
-                    f"**Findings:** {len(rows)} | **Estimated Monthly Savings:** `${subtotal:,.2f}/mo`\n\n"
-                    f"{md_table}\n"
-                )
-            else:
-                summary_rows.append((name, "SUCCEEDED", len(rows), "Diagnostic"))
-                print(f"  -> SUCCEEDED | {len(rows)} rows (diagnostic)")
-                md_table = format_markdown_table(columns, rows, limit=15)
-                diagnostic_sections.append(
-                    f"### {title}\n"
-                    f"**Rows Returned:** {len(rows)}\n\n"
-                    f"{md_table}\n"
-                )
-
-        except Exception as exc:
-            err_payload = {"query": name, "error": str(exc)}
-            (raw_dir / f"{name}_error.json").write_text(json.dumps(err_payload, indent=2), encoding="utf-8")
-            summary_rows.append((name, "FAILED", 0, "Error"))
-            print(f"  -> FAILED | {exc}", file=sys.stderr)
-            target = savings_sections if category == "savings" else diagnostic_sections
-            target.append(f"### {title}\n**Status:** FAILED — `{exc}`\n")
-
+    summary = summarize(results)
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    report_content = (
-        f"# Databricks 30-Day FinOps Audit Report\n\n"
-        f"- **Generated:** {timestamp}\n"
-        f"- **Profile:** `{args.profile}`\n"
-        f"- **Warehouse ID:** `{args.warehouse_id}`\n\n"
-        f"## Executive Summary\n"
-        f"- **Total Identified Monthly Savings:** `${total_monthly_savings:,.2f}/mo`\n"
-        f"- **Annualized Run-Rate Savings:** `${total_monthly_savings * 12:,.2f}/yr`\n\n"
-        f"---\n\n"
-        f"## Part 1: Direct Savings Opportunities\n\n"
-        + "\n---\n\n".join(savings_sections)
-        + "\n---\n\n"
-        f"## Part 2: Serverless, Culprit Drill-Downs & Governance Diagnostics\n\n"
-        + "\n---\n\n".join(diagnostic_sections)
+    report_path = out_dir / "finops_audit_report.md"
+    report_path.write_text(
+        build_report(results, summary, args.profile, args.warehouse_id, timestamp), encoding="utf-8"
     )
 
-    report_path = out_dir / "finops_audit_report.md"
-    report_path.write_text(report_content, encoding="utf-8")
-
     print("\n" + "=" * 74)
-    print(f"{'Query':<36} {'Status':<12} {'Rows':<8} {'Result'}")
+    print(f"{'Query':<36} {'Status':<12} {'Rows':<8} {'Est. savings'}")
     print("-" * 74)
-    for name, status, count, sav in summary_rows:
-        print(f"{name:<36} {status:<12} {count:<8} {sav}")
+    for res in results:
+        name = res["cfg"]["name"]
+        if res["error"]:
+            status, outcome = "FAILED", "Unknown"
+        elif res["cfg"]["category"] == "savings":
+            status, outcome = "SUCCEEDED", f"${summary['found'][name]:,.2f}/mo"
+        else:
+            status, outcome = "SUCCEEDED", "Diagnostic"
+        print(f"{name:<36} {status:<12} {len(res['rows']):<8} {outcome}")
     print("=" * 74)
-    print(f"TOTAL ESTIMATED SAVINGS: ${total_monthly_savings:,.2f}/mo (${total_monthly_savings * 12:,.2f}/yr)")
+    if summary["overlap"] >= 0.01:
+        print(f"Overlap between checks, counted once: -${summary['overlap']:,.2f}/mo")
+    label = "INCOMPLETE ESTIMATED SAVINGS" if summary["total_incomplete"] else "TOTAL ESTIMATED SAVINGS"
+    total = summary["total"]
+    print(f"{label}: ${total:,.2f}/mo (${total * 12:,.2f}/yr)")
+    print("Estimate from list prices and fixed savings rates. See the report for the assumptions.")
     print(f"Report saved to: {report_path}")
 
-    if not args.no_upsell and total_monthly_savings > 0:
+    if summary["failed"]:
+        print(f"\n[WARNING] {len(summary['failed'])} check(s) failed: {', '.join(summary['failed'])}", file=sys.stderr)
+
+    if not args.no_upsell and total > 0:
         print("\nWant automated weekly audits, BI-tool culprit checks (Metabase/Looker),")
         print(f"and ready-to-merge Terraform/GitHub PRs? -> {PRO_UPGRADE_URL}")
 
+    return EXIT_INCOMPLETE if summary["failed"] else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
