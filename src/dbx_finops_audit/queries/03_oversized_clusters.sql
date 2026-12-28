@@ -19,6 +19,7 @@ cluster_cost AS (
   SELECT
     u.workspace_id,
     u.usage_metadata.cluster_id,
+    MAX(u.usage_metadata.job_id) AS job_id,
     SUM(u.usage_quantity * lp.pricing.default) AS cost_30d_usd
   FROM system.billing.usage u
   JOIN system.billing.list_prices lp
@@ -33,6 +34,7 @@ cluster_cost AS (
 SELECT
   u.workspace_id,
   u.cluster_id,
+  c.job_id,
   ROUND(u.avg_cpu_pct, 1) AS avg_cpu_pct,
   ROUND(u.p95_cpu_pct, 1) AS p95_cpu_pct,
   ROUND(u.avg_mem_pct, 1) AS avg_mem_pct,
